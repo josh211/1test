@@ -13,6 +13,8 @@ Architecture mirrors Evite's service decomposition as modules of one process:
   - activity  (host-facing notification feed, replaces email notifications)
 """
 
+import csv
+import io
 import json
 import os
 import re
@@ -20,7 +22,7 @@ import secrets
 import sqlite3
 import sys
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -87,6 +89,16 @@ CREATE TABLE IF NOT EXISTS item_claims (
     quantity INTEGER NOT NULL DEFAULT 1,
     UNIQUE (item_id, guest_id)
 );
+CREATE TABLE IF NOT EXISTS photos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    guest_id INTEGER REFERENCES guests(id) ON DELETE CASCADE,
+    token TEXT UNIQUE NOT NULL,
+    author_name TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    data BLOB NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS activity (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
@@ -135,11 +147,20 @@ _local = threading.local()
 def db():
     conn = getattr(_local, "conn", None)
     if conn is None:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(DB_PATH, timeout=10)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA journal_mode = WAL")
         _local.conn = conn
     return conn
+
+
+def rollback_if_dirty():
+    """A handler that raises mid-write leaves an open transaction on this
+    thread's connection, which would lock out every other request thread."""
+    conn = getattr(_local, "conn", None)
+    if conn is not None and conn.in_transaction:
+        conn.rollback()
 
 
 def now():
@@ -162,6 +183,15 @@ class ApiError(Exception):
         super().__init__(message)
         self.status = status
         self.message = message
+
+
+class Binary:
+    """Non-JSON API response (image bytes, CSV download, .ics file)."""
+
+    def __init__(self, body, content_type, filename=None):
+        self.body = body
+        self.content_type = content_type
+        self.filename = filename
 
 
 def clean_str(payload, key, default="", max_len=2000):
@@ -223,6 +253,14 @@ GUEST_QUERY = """
 SELECT g.*, r.status, r.party_size, r.message, r.updated_at AS rsvp_updated_at
 FROM guests g LEFT JOIN rsvps r ON r.guest_id = g.id
 """
+
+
+def photos_for(event_id):
+    rows = db().execute(
+        "SELECT id, token, guest_id, author_name, created_at FROM photos WHERE event_id=? ORDER BY id",
+        (event_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def event_counts(event_id):
@@ -356,6 +394,7 @@ def api_get_event(h, payload, event_id):
     d["guests"] = [guest_dict(r) for r in rows]
     d["comments"] = comments_for(event_id)
     d["items"] = items_for(event_id)
+    d["photos"] = photos_for(event_id)
     d["activity"] = [dict(r) for r in db().execute(
         "SELECT kind, detail, created_at FROM activity WHERE event_id=? ORDER BY id DESC LIMIT 50",
         (event_id,)).fetchall()]
@@ -474,6 +513,7 @@ def invite_payload(guest_row):
                       for r in going],
         "comments": comments_for(event["id"]),
         "items": items_for(event["id"]),
+        "photos": photos_for(event["id"]),
     }
 
 
@@ -571,6 +611,115 @@ def api_claim_item(h, payload, token, item_id):
     return invite_payload(get_guest_by_token(token))
 
 
+MAX_PHOTO_BYTES = 8 * 1024 * 1024
+MAX_PHOTOS_PER_EVENT = 300
+IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
+
+
+def save_photo(event_id, guest_id, author_name, content_type, data):
+    content_type = (content_type or "").split(";")[0].strip().lower()
+    if content_type not in IMAGE_TYPES:
+        raise ApiError(415, "upload a JPEG, PNG, GIF, or WebP image")
+    if not data:
+        raise ApiError(400, "empty upload")
+    count = db().execute("SELECT COUNT(*) AS n FROM photos WHERE event_id=?",
+                         (event_id,)).fetchone()["n"]
+    if count >= MAX_PHOTOS_PER_EVENT:
+        raise ApiError(409, "the album is full")
+    db().execute(
+        """INSERT INTO photos (event_id, guest_id, token, author_name, content_type, data, created_at)
+           VALUES (?,?,?,?,?,?,?)""",
+        (event_id, guest_id, new_token(), author_name, content_type, data, now()),
+    )
+    record_activity(event_id, "photo", f"{author_name} added a photo to the album")
+    db().commit()
+
+
+def api_host_photo_upload(h, raw, event_id):
+    row = get_event_or_404(event_id)
+    save_photo(event_id, None, row["host_name"] or "Host", h.headers.get("Content-Type"), raw)
+    return {"photos": photos_for(event_id)}
+
+
+def api_guest_photo_upload(h, raw, token):
+    guest = get_guest_by_token(token)
+    save_photo(guest["event_id"], guest["id"], guest["name"], h.headers.get("Content-Type"), raw)
+    return invite_payload(get_guest_by_token(token))
+
+
+def api_photo_get(h, payload, ptoken):
+    row = db().execute("SELECT content_type, data FROM photos WHERE token=?", (ptoken,)).fetchone()
+    if row is None:
+        raise ApiError(404, "photo not found")
+    return Binary(row["data"], row["content_type"])
+
+
+def api_host_photo_delete(h, payload, event_id, photo_id):
+    cur = db().execute("DELETE FROM photos WHERE id=? AND event_id=?", (photo_id, event_id))
+    if cur.rowcount == 0:
+        raise ApiError(404, "photo not found")
+    db().commit()
+    return {"photos": photos_for(event_id)}
+
+
+def api_guest_photo_delete(h, payload, token, photo_id):
+    guest = get_guest_by_token(token)
+    cur = db().execute("DELETE FROM photos WHERE id=? AND event_id=? AND guest_id=?",
+                       (photo_id, guest["event_id"], guest["id"]))
+    if cur.rowcount == 0:
+        raise ApiError(404, "photo not found (you can only remove your own)")
+    db().commit()
+    return invite_payload(get_guest_by_token(token))
+
+
+def api_guests_csv(h, payload, event_id):
+    get_event_or_404(event_id)
+    rows = db().execute(GUEST_QUERY + " WHERE g.event_id=? ORDER BY g.id", (event_id,)).fetchall()
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["name", "email", "rsvp", "party_size", "message",
+                "invited_at", "viewed_at", "responded_at"])
+    for g in rows:
+        w.writerow([g["name"], g["email"], g["status"] or "no reply",
+                    g["party_size"] if g["status"] else "", g["message"] or "",
+                    g["invited_at"], g["viewed_at"], g["rsvp_updated_at"] or ""])
+    return Binary(buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", "guest-list.csv")
+
+
+def ics_escape(s):
+    return (s.replace("\\", "\\\\").replace(";", "\\;")
+             .replace(",", "\\,").replace("\r\n", "\\n").replace("\n", "\\n"))
+
+
+def api_invite_ics(h, payload, token):
+    guest = get_guest_by_token(token)
+    event = db().execute("SELECT * FROM events WHERE id=?", (guest["event_id"],)).fetchone()
+    if not event["starts_at"]:
+        raise ApiError(400, "this event has no date yet")
+    try:
+        start = datetime.fromisoformat(event["starts_at"])
+        end = datetime.fromisoformat(event["ends_at"]) if event["ends_at"] else start + timedelta(hours=2)
+    except ValueError:
+        raise ApiError(400, "this event's date is not calendar-compatible")
+    fmt = "%Y%m%dT%H%M%S"  # floating local time — the party is wherever the guest is
+    lines = [
+        "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Evite Local//EN", "BEGIN:VEVENT",
+        f"UID:{event['token']}@evite-local",
+        f"DTSTAMP:{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}",
+        f"DTSTART:{start.strftime(fmt)}", f"DTEND:{end.strftime(fmt)}",
+        f"SUMMARY:{ics_escape(event['title'])}",
+    ]
+    if event["location"]:
+        lines.append(f"LOCATION:{ics_escape(event['location'])}")
+    desc = event["description"]
+    if event["host_name"]:
+        desc = f"Hosted by {event['host_name']}." + (f"\n{desc}" if desc else "")
+    if desc:
+        lines.append(f"DESCRIPTION:{ics_escape(desc)}")
+    lines += ["END:VEVENT", "END:VCALENDAR"]
+    return Binary("\r\n".join(lines).encode(), "text/calendar; charset=utf-8", "invitation.ics")
+
+
 def api_get_open_event(h, payload, token):
     """Public shareable-link view: event info without any guest identity."""
     event = db().execute("SELECT * FROM events WHERE token=?", (token,)).fetchone()
@@ -607,23 +756,30 @@ def api_join_open_event(h, payload, token):
 
 
 ROUTES = [
-    ("GET",    re.compile(r"^/api/templates$"), api_templates),
-    ("GET",    re.compile(r"^/api/events$"), api_list_events),
-    ("POST",   re.compile(r"^/api/events$"), api_create_event),
-    ("GET",    re.compile(r"^/api/events/(\d+)$"), api_get_event),
-    ("PUT",    re.compile(r"^/api/events/(\d+)$"), api_update_event),
-    ("DELETE", re.compile(r"^/api/events/(\d+)$"), api_delete_event),
-    ("POST",   re.compile(r"^/api/events/(\d+)/guests$"), api_add_guests),
-    ("DELETE", re.compile(r"^/api/events/(\d+)/guests/(\d+)$"), api_delete_guest),
-    ("POST",   re.compile(r"^/api/events/(\d+)/comments$"), api_host_comment),
-    ("POST",   re.compile(r"^/api/events/(\d+)/items$"), api_add_item),
-    ("DELETE", re.compile(r"^/api/events/(\d+)/items/(\d+)$"), api_delete_item),
-    ("GET",    re.compile(r"^/api/invite/([A-Za-z0-9_-]+)$"), api_get_invite),
-    ("POST",   re.compile(r"^/api/invite/([A-Za-z0-9_-]+)/rsvp$"), api_rsvp),
-    ("POST",   re.compile(r"^/api/invite/([A-Za-z0-9_-]+)/comments$"), api_guest_comment),
-    ("POST",   re.compile(r"^/api/invite/([A-Za-z0-9_-]+)/items/(\d+)/claim$"), api_claim_item),
-    ("GET",    re.compile(r"^/api/open/([A-Za-z0-9_-]+)$"), api_get_open_event),
-    ("POST",   re.compile(r"^/api/open/([A-Za-z0-9_-]+)/join$"), api_join_open_event),
+    ("GET",    re.compile(r"^/api/templates$"), api_templates, "json"),
+    ("GET",    re.compile(r"^/api/events$"), api_list_events, "json"),
+    ("POST",   re.compile(r"^/api/events$"), api_create_event, "json"),
+    ("GET",    re.compile(r"^/api/events/(\d+)$"), api_get_event, "json"),
+    ("PUT",    re.compile(r"^/api/events/(\d+)$"), api_update_event, "json"),
+    ("DELETE", re.compile(r"^/api/events/(\d+)$"), api_delete_event, "json"),
+    ("POST",   re.compile(r"^/api/events/(\d+)/guests$"), api_add_guests, "json"),
+    ("GET",    re.compile(r"^/api/events/(\d+)/guests\.csv$"), api_guests_csv, "json"),
+    ("DELETE", re.compile(r"^/api/events/(\d+)/guests/(\d+)$"), api_delete_guest, "json"),
+    ("POST",   re.compile(r"^/api/events/(\d+)/comments$"), api_host_comment, "json"),
+    ("POST",   re.compile(r"^/api/events/(\d+)/items$"), api_add_item, "json"),
+    ("DELETE", re.compile(r"^/api/events/(\d+)/items/(\d+)$"), api_delete_item, "json"),
+    ("POST",   re.compile(r"^/api/events/(\d+)/photos$"), api_host_photo_upload, "raw"),
+    ("DELETE", re.compile(r"^/api/events/(\d+)/photos/(\d+)$"), api_host_photo_delete, "json"),
+    ("GET",    re.compile(r"^/api/photos/([A-Za-z0-9_-]+)$"), api_photo_get, "json"),
+    ("GET",    re.compile(r"^/api/invite/([A-Za-z0-9_-]+)$"), api_get_invite, "json"),
+    ("GET",    re.compile(r"^/api/invite/([A-Za-z0-9_-]+)/calendar\.ics$"), api_invite_ics, "json"),
+    ("POST",   re.compile(r"^/api/invite/([A-Za-z0-9_-]+)/rsvp$"), api_rsvp, "json"),
+    ("POST",   re.compile(r"^/api/invite/([A-Za-z0-9_-]+)/comments$"), api_guest_comment, "json"),
+    ("POST",   re.compile(r"^/api/invite/([A-Za-z0-9_-]+)/items/(\d+)/claim$"), api_claim_item, "json"),
+    ("POST",   re.compile(r"^/api/invite/([A-Za-z0-9_-]+)/photos$"), api_guest_photo_upload, "raw"),
+    ("DELETE", re.compile(r"^/api/invite/([A-Za-z0-9_-]+)/photos/(\d+)$"), api_guest_photo_delete, "json"),
+    ("GET",    re.compile(r"^/api/open/([A-Za-z0-9_-]+)$"), api_get_open_event, "json"),
+    ("POST",   re.compile(r"^/api/open/([A-Za-z0-9_-]+)/join$"), api_join_open_event, "json"),
 ]
 
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -638,12 +794,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 
-    def _send(self, status, body, content_type):
+    def _send(self, status, body, content_type, filename=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -665,14 +823,28 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "JSON body must be an object")
         return payload
 
+    def read_raw(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_PHOTO_BYTES:
+            raise ApiError(413, "photo too large (8 MB max)")
+        return self.rfile.read(length)
+
     def handle_api(self, method, path):
-        for m, pattern, func in ROUTES:
+        for m, pattern, func, kind in ROUTES:
             match = pattern.match(path)
             if match and m == method:
-                payload = self.read_payload() if method in ("POST", "PUT") else {}
+                if kind == "raw":
+                    payload = self.read_raw()
+                elif method in ("POST", "PUT"):
+                    payload = self.read_payload()
+                else:
+                    payload = {}
                 args = [int(a) if a.isdigit() else a for a in match.groups()]
-                return self.send_json(200, func(self, payload, *args))
-        for m, pattern, _ in ROUTES:
+                result = func(self, payload, *args)
+                if isinstance(result, Binary):
+                    return self._send(200, result.body, result.content_type, result.filename)
+                return self.send_json(200, result)
+        for m, pattern, _, _ in ROUTES:
             if pattern.match(path):
                 raise ApiError(405, "method not allowed")
         raise ApiError(404, "no such endpoint")
@@ -705,6 +877,8 @@ class Handler(BaseHTTPRequestHandler):
             import traceback
             traceback.print_exc()
             self.send_json(500, {"error": "internal error"})
+        finally:
+            rollback_if_dirty()
 
     def do_GET(self):
         self.dispatch("GET")

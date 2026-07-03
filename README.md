@@ -25,8 +25,12 @@ The core Evite product loop, reproduced locally:
 | RSVP-by deadline & guest-list capacity | Deadline blocks late responses; capacity rejects RSVPs that would overflow the room |
 | Guest messaging / comments | Shared message wall for host and guests |
 | "What to bring" signup list | Items with quantities, claim/un-claim, progress bars |
-| Email notifications to the host | Local **activity feed** (views, RSVPs, comments, claims, joins) |
+| Email notifications to the host | Local **activity feed** (views, RSVPs, comments, claims, joins, photos) |
 | Invitation-opened tracking | "Viewed" status per guest |
+| Shared photo album | Host and guests upload photos (stored in SQLite, 8 MB/photo); guests can remove their own, the host can remove any |
+| Automatic RSVP reminders | One-click **"Copy reminder for non-responders"** — pre-written nudges with each guest's private link |
+| Calendar integration | **Add to calendar** button on every invitation downloads a standard `.ics` file |
+| Guest-list export | One-click CSV download of names, emails, RSVPs, and timestamps |
 
 ## Architecture
 
@@ -47,7 +51,7 @@ This project mirrors that decomposition, collapsed into one process so it can be
 └──────────────┬─────────────────────────────────────────┘
                │ SQLite (data/evite-local.db)
                ▼
-   events · guests · rsvps · comments · items · item_claims · activity
+   events · guests · rsvps · comments · items · item_claims · photos · activity
 ```
 
 - **Delivery becomes links.** Evite sends invitations through email/SMS providers; a private

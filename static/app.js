@@ -95,6 +95,22 @@ function inviteCardHTML(ev, { small = false } = {}) {
     </div>`;
 }
 
+function photoGridHTML(photos, canDelete) {
+  if (!photos.length) return `<p class="mut">No photos yet.</p>`;
+  return `<div class="photo-grid">${photos.map(p => `
+    <div class="photo">
+      <img src="/api/photos/${p.token}" alt="photo by ${esc(p.author_name)}" loading="lazy">
+      ${canDelete(p) ? `<button class="del" data-del-photo="${p.id}" title="Remove photo">✕</button>` : ""}
+      <div class="by">${esc(p.author_name)}</div>
+    </div>`).join("")}</div>`;
+}
+
+async function uploadPhoto(url, file) {
+  if (file.size > 8 * 1024 * 1024) throw new Error("Photo too large (8 MB max)");
+  const res = await fetch(url, { method: "POST", headers: { "Content-Type": file.type }, body: file });
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || "upload failed");
+}
+
 function topbar(extra = "") {
   return `
     <div class="topbar">
@@ -417,6 +433,13 @@ async function viewHostEvent(id) {
             <div class="field" style="margin-top:.8rem"><textarea id="host-comment" rows="2" placeholder="Post an update for your guests…"></textarea></div>
             <button class="btn" id="post-comment">Post as host</button>
           </div>
+
+          <div class="card">
+            <h2>Photo album</h2>
+            ${photoGridHTML(ev.photos, () => true)}
+            <input type="file" id="photo-file" accept="image/jpeg,image/png,image/gif,image/webp" hidden>
+            <button class="btn" id="upload-photo">＋ Add photo</button>
+          </div>
         </div>
 
         <div>
@@ -429,6 +452,8 @@ async function viewHostEvent(id) {
                 <button class="btn small" data-copy="${origin}/e/${ev.token}">copy</button></div>` : `
               <p class="mut">Shareable link is off for this event.</p>`}
             <button class="btn" id="copy-all" ${ev.guests.length ? "" : "disabled"}>Copy all guest links</button>
+            <button class="btn" id="copy-reminders" ${c.no_reply ? "" : "disabled"}>Copy reminder for ${c.no_reply} non-responder${c.no_reply === 1 ? "" : "s"}</button>
+            <a class="btn" href="/api/events/${id}/guests.csv" download>Export guest list (CSV)</a>
           </div>
 
           <div class="card">
@@ -490,6 +515,27 @@ async function viewHostEvent(id) {
     const lines = ev.guests.map(g => `${g.name}: ${origin}/i/${g.token}`).join("\n");
     copy(lines);
   };
+  document.getElementById("copy-reminders").onclick = () => {
+    const when = ev.starts_at ? fmtDate(ev.starts_at) : "soon";
+    const lines = ev.guests.filter(g => !g.rsvp).map(g =>
+      `${g.name}: Friendly reminder — "${ev.title}" is ${when}. RSVP here: ${origin}/i/${g.token}`);
+    copy(lines.join("\n"));
+  };
+  const photoFile = document.getElementById("photo-file");
+  document.getElementById("upload-photo").onclick = () => photoFile.click();
+  photoFile.onchange = async () => {
+    const f = photoFile.files[0];
+    if (!f) return;
+    try {
+      await uploadPhoto(`/api/events/${id}/photos`, f);
+      viewHostEvent(id);
+    } catch (err) { toast(err.message); }
+  };
+  document.querySelectorAll("[data-del-photo]").forEach(b => b.onclick = async () => {
+    if (!confirm("Remove this photo?")) return;
+    await api("DELETE", `/api/events/${id}/photos/${b.dataset.delPhoto}`);
+    viewHostEvent(id);
+  });
   document.getElementById("del-event").onclick = async () => {
     if (!confirm(`Delete "${ev.title}" and all of its guests, RSVPs, and messages?`)) return;
     await api("DELETE", `/api/events/${id}`);
@@ -583,7 +629,7 @@ function viewEditEvent(ev) {
 
 async function viewInvite(token) {
   const data = await api("GET", `/api/invite/${token}`);
-  const { event: ev, guest, counts, responses, comments, items } = data;
+  const { event: ev, guest, counts, responses, comments, items, photos } = data;
   const mine = guest.rsvp;
 
   const deadline = ev.rsvp_deadline ? new Date(ev.rsvp_deadline + "T23:59:59") : null;
@@ -638,6 +684,8 @@ async function viewInvite(token) {
         ${mine ? `<p class="mut" style="text-align:center;margin-bottom:0">You responded <b>${
           { yes: "going", no: "not going", maybe: "maybe" }[mine.status]}</b>${
           mine.party_size > 1 ? ` with a party of ${mine.party_size}` : ""}. You can change it any time.</p>` : ""}
+        ${ev.starts_at ? `<p style="text-align:center;margin-bottom:0;margin-top:.9rem">
+          <a class="btn small" href="/api/invite/${token}/calendar.ics" download>📅 Add to calendar</a></p>` : ""}
       </div>
 
       <div class="card">
@@ -656,6 +704,13 @@ async function viewInvite(token) {
         <div class="field" style="margin-top:.8rem">
           <textarea id="g-comment" rows="2" placeholder="Leave a message for the group…"></textarea></div>
         <button class="btn" id="post-comment">Post</button>
+      </div>
+
+      <div class="card">
+        <h2>Photo album</h2>
+        ${photoGridHTML(photos, p => p.guest_id === guest.id)}
+        <input type="file" id="photo-file" accept="image/jpeg,image/png,image/gif,image/webp" hidden>
+        <button class="btn" id="upload-photo">＋ Add a photo</button>
       </div>
       <p class="footer-note">💌 Evite Local — this invitation lives on the host's machine, not the cloud.</p>
     </div>`;
@@ -710,6 +765,20 @@ async function viewInvite(token) {
   });
   document.querySelectorAll("[data-unclaim]").forEach(b => b.onclick = async () => {
     await api("POST", `/api/invite/${token}/items/${b.dataset.unclaim}/claim`, { quantity: 0 });
+    viewInvite(token);
+  });
+  const photoFile = document.getElementById("photo-file");
+  document.getElementById("upload-photo").onclick = () => photoFile.click();
+  photoFile.onchange = async () => {
+    const f = photoFile.files[0];
+    if (!f) return;
+    try {
+      await uploadPhoto(`/api/invite/${token}/photos`, f);
+      viewInvite(token);
+    } catch (err) { toast(err.message); }
+  };
+  document.querySelectorAll("[data-del-photo]").forEach(b => b.onclick = async () => {
+    await api("DELETE", `/api/invite/${token}/photos/${b.dataset.delPhoto}`);
     viewInvite(token);
   });
 }

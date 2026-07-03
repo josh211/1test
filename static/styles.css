@@ -203,6 +203,28 @@ table.guests tr:last-child td { border-bottom: none; }
 .item-row .bar > div { height: 100%; background: var(--ok); border-radius: 999px; }
 .item-row .claimers { color: var(--muted); font-size: .78rem; }
 
+/* ---------- photo album ---------- */
+.photo-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+  gap: .6rem; margin-bottom: .9rem;
+}
+.photo {
+  position: relative; aspect-ratio: 1; border-radius: 10px; overflow: hidden;
+  border: 1px solid var(--line); background: #eeebe4;
+}
+.photo img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.photo .del {
+  position: absolute; top: 5px; right: 5px; width: 24px; height: 24px;
+  border: none; border-radius: 50%; background: rgba(0,0,0,.55); color: #fff;
+  font-size: .75rem; line-height: 1; display: none;
+}
+.photo:hover .del { display: block; }
+.photo .by {
+  position: absolute; bottom: 0; left: 0; right: 0;
+  background: rgba(0,0,0,.45); color: #fff; font-size: .68rem;
+  padding: .12rem .4rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
 /* ---------- share / copy ---------- */
 .share-line {
   display: flex; gap: .5rem; align-items: center;
